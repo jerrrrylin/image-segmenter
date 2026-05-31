@@ -20,7 +20,8 @@ def _init_gui():
 
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-MIN_AREA_RATIO = 0.01  # masks below 1% of image area are noise
+MIN_AREA_RATIO = 0.003  # masks below 0.3% of image area are noise
+MAX_BG_RATIO = 0.45  # masks above 45% of image area are background
 MAX_SIDE = 2048  # max dimension for SAM2 input to avoid CUDA OOM
 
 
@@ -43,25 +44,28 @@ def generate_output_paths(image_path: Path, count: int) -> list[Path]:
 
 
 def filter_masks(masks: list[dict], image_shape: tuple[int, int]) -> list[dict]:
-    """Remove small masks, merge overlapping masks, sort by area descending."""
+    """Remove background/small masks, merge overlapping masks, sort by area descending."""
     h, w = image_shape[:2]
     total_area = h * w
     min_area = total_area * MIN_AREA_RATIO
-    filtered = [m for m in masks if m["area"] >= min_area]
+    max_bg_area = total_area * MAX_BG_RATIO
+    filtered = [
+        m for m in masks
+        if min_area <= m["area"] <= max_bg_area
+    ]
     filtered.sort(key=lambda m: m["area"], reverse=True)
     return _merge_overlapping_masks(filtered)
 
 
 def _merge_overlapping_masks(
     masks: list[dict],
-    pixel_threshold: float = 0.15,
-    bbox_threshold: float = 0.3,
+    pixel_threshold: float = 0.5,
+    bbox_iou_threshold: float = 0.1,
 ) -> list[dict]:
-    """Merge smaller masks into larger masks using pixel overlap and bbox proximity.
+    """Merge masks based on pixel overlap, then bbox proximity.
 
-    A smaller mask j is merged into larger mask i if:
-    - >pixel_threshold of j's pixels overlap with i, OR
-    - >bbox_threshold of j's bbox overlaps with i's bbox (spatial proximity).
+    Pass 1: merge if >pixel_threshold of j's pixels overlap with i.
+    Pass 2: merge if bbox IoU > bbox_iou_threshold (catches adjacent parts).
     """
     if not masks:
         return masks
@@ -69,6 +73,7 @@ def _merge_overlapping_masks(
     merged = [dict(m) for m in masks]
     keep = [True] * len(merged)
 
+    # Pass 1: pixel overlap
     for i in range(len(merged)):
         if not keep[i]:
             continue
@@ -77,27 +82,28 @@ def _merge_overlapping_masks(
             if not keep[j]:
                 continue
             seg_j = merged[j]["segmentation"]
-
-            should_merge = False
-
-            # Criterion 1: pixel overlap ratio
             overlap = np.logical_and(seg_i, seg_j).sum()
             if seg_j.sum() > 0 and overlap / seg_j.sum() > pixel_threshold:
-                should_merge = True
-
-            # Criterion 2: bbox overlap ratio
-            if not should_merge:
-                bbox_ratio = _bbox_overlap_ratio(
-                    merged[i]["bbox"], merged[j]["bbox"]
-                )
-                if bbox_ratio > bbox_threshold:
-                    should_merge = True
-
-            if should_merge:
                 merged[i]["segmentation"] = np.logical_or(seg_i, seg_j)
                 merged[i]["area"] = int(merged[i]["segmentation"].sum())
                 merged[i]["bbox"] = _union_bbox(merged[i]["bbox"], merged[j]["bbox"])
                 seg_i = merged[i]["segmentation"]
+                keep[j] = False
+
+    # Pass 2: bbox IoU (merges adjacent parts of the same object)
+    for i in range(len(merged)):
+        if not keep[i]:
+            continue
+        for j in range(i + 1, len(merged)):
+            if not keep[j]:
+                continue
+            iou = _bbox_iou(merged[i]["bbox"], merged[j]["bbox"])
+            if iou > bbox_iou_threshold:
+                merged[i]["segmentation"] = np.logical_or(
+                    merged[i]["segmentation"], merged[j]["segmentation"]
+                )
+                merged[i]["area"] = int(merged[i]["segmentation"].sum())
+                merged[i]["bbox"] = _union_bbox(merged[i]["bbox"], merged[j]["bbox"])
                 keep[j] = False
 
     result = [merged[i] for i in range(len(merged)) if keep[i]]
@@ -105,13 +111,10 @@ def _merge_overlapping_masks(
     return result
 
 
-def _bbox_overlap_ratio(a: list, b: list) -> float:
-    """How much of bbox b's area overlaps with bbox a. Returns 0..1."""
+def _bbox_iou(a: list, b: list) -> float:
+    """IoU of two [x, y, w, h] bounding boxes."""
     ax, ay, aw, ah = [int(v) for v in a]
     bx, by, bw, bh = [int(v) for v in b]
-    b_area = bw * bh
-    if b_area == 0:
-        return 0.0
     x1 = max(ax, bx)
     y1 = max(ay, by)
     x2 = min(ax + aw, bx + bw)
@@ -119,7 +122,8 @@ def _bbox_overlap_ratio(a: list, b: list) -> float:
     if x1 >= x2 or y1 >= y2:
         return 0.0
     inter = (x2 - x1) * (y2 - y1)
-    return inter / b_area
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
 
 
 def _union_bbox(a: list, b: list) -> list:

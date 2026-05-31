@@ -1,5 +1,4 @@
 @echo off
 cd /d "%~dp0"
-pip install -r requirements.txt
-python image_segmenter.py
+"C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe" image_segmenter.py
 pause
